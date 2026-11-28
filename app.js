@@ -404,7 +404,7 @@ function sessionCard(s) {
     <a class="card scard" href="#/session/${s.id}">
       <div class="datebox"><b>${d.getDate()}</b><small>${d.toLocaleDateString('en-GB', { month: 'short' })}</small></div>
       <div class="mid">
-        <div class="title">${d.toLocaleDateString('en-GB', { weekday: 'long' })}${!isDue(s) ? '<span class="chip-s">Upcoming</span>' : c.unpaid ? `<span class="chip-s warn">${c.unpaid} unpaid</span>` : ''}</div>
+        <div class="title">${d.toLocaleDateString('en-GB', { weekday: 'long' })}${duplicateOf(s) ? '<span class="chip-s warn">Duplicate?</span>' : ''}${!isDue(s) ? '<span class="chip-s">Upcoming</span>' : c.unpaid ? `<span class="chip-s warn">${c.unpaid} unpaid</span>` : ''}</div>
         <div class="muted small">${c.paid}/${s.attendees.length} paid · ${rm(s.fee)}/pax${s.courts ? ` · ${s.courts} court${s.courts > 1 ? 's' : ''}` : ''}</div>
       </div>
       ${isDue(s)
@@ -746,9 +746,9 @@ window.addEventListener('hashchange', () => {
 });
 
 // ---------- files ----------
-// Backup always uses one file name. Where the browser supports the File System Access API
-// (desktop Chrome/Edge), the chosen file handle is remembered so later exports overwrite it.
-// Android Chrome has no such API; there it's a normal download with the same fixed name.
+// Backup always uses one file name. On desktop Chrome/Edge (File System Access API) the chosen
+// file handle is remembered so later exports overwrite it. Phones always get a normal download:
+// newer Android Chrome exposes the picker too, but it fails there and the backup never saved.
 const BACKUP_NAME = 'pickleball-backup.json';
 function handleStore(mode, fn) {
   return new Promise((resolve, reject) => {
@@ -767,7 +767,8 @@ const setBackupHandle = h => handleStore('readwrite', st => h ? st.put(h, 'backu
 
 // Returns a toast message, or null if the user cancelled.
 async function saveBackup(text) {
-  if (window.showSaveFilePicker) {
+  const phone = navigator.userAgentData?.mobile ?? /Android|iPhone|iPad/i.test(navigator.userAgent);
+  if (window.showSaveFilePicker && !phone) {
     try {
       let handle = await getBackupHandle();
       if (handle && await handle.requestPermission({ mode: 'readwrite' }) !== 'granted') handle = null;
@@ -853,16 +854,26 @@ document.getElementById('import-file').addEventListener('change', async e => {
   }
 });
 
+// ---------- duplicate sessions ----------
+// Same date and start time as another session (two sessions with no start time on one date also match).
+const duplicateOf = s => db.sessions.find(x => x.id !== s.id && x.date === s.date && x.startTime === s.startTime);
+const slotText = s => fmtDate(s.date, { weekday: 'short', day: 'numeric', month: 'short' }) + (s.startTime ? ' at ' + timeRange({ startTime: s.startTime }) : '');
+
 // ---------- actions ----------
 // Each action receives (el, s) where s is the session from data-sid (or the current page).
 const actions = {
-  'new-session'() {
+  async 'new-session'() {
     const last = sorted()[0];
     const s = {
       id: uid(), date: today(),
       startTime: last?.startTime ?? '', hours: last?.hours ?? null, venue: last?.venue ?? '', courtNo: '',
       fee: last?.fee ?? 20, courtCost: last?.courtCost ?? 0, courts: last?.courts ?? null, maxPlayers: last?.maxPlayers ?? null, attendees: [],
     };
+    const dup = duplicateOf(s);
+    if (dup && !await ask({ title: 'Duplicate session?', message: `There is already a session on ${slotText(dup)}. Create another one anyway?`, ok: 'Create anyway', cancel: 'Open existing' })) {
+      location.hash = '#/session/' + dup.id;
+      return;
+    }
     db.sessions.push(s);
     save();
     location.hash = '#/session/' + s.id;
@@ -974,7 +985,7 @@ const actions = {
     const prev = db.lastBackup;
     db.lastBackup = today();
     const done = await saveBackup(JSON.stringify(db, null, 2));
-    if (!done) { db.lastBackup = prev; return; }
+    if (!done) { db.lastBackup = prev; toast('Backup cancelled'); return; }
     save();
     render();
     toast(done);
@@ -1024,10 +1035,21 @@ main.addEventListener('input', e => {
   if (field === 'venue') document.getElementById('venue-suggest').innerHTML = venueSuggestHtml(s, v);
 });
 
-main.addEventListener('change', e => {
-  const s = currentSession();
-  if (!s || e.target.dataset.field !== 'date') return;
-  if (e.target.value) s.date = e.target.value;
+// Remember date/start time on focus so a change that creates a duplicate can be undone.
+const fieldBefore = {};
+main.addEventListener('focusin', e => {
+  const s = currentSession(), f = e.target.dataset?.field;
+  if (s && (f === 'date' || f === 'startTime')) fieldBefore[f] = s[f];
+});
+
+main.addEventListener('change', async e => {
+  const s = currentSession(), field = e.target.dataset.field;
+  if (!s || (field !== 'date' && field !== 'startTime')) return;
+  if (field === 'date' && e.target.value) s.date = e.target.value;
+  const dup = duplicateOf(s);
+  if (dup && !await ask({ title: 'Duplicate session?', message: `Another session is already on ${slotText(dup)}. Keep both?`, ok: 'Keep both', cancel: 'Undo change' })) {
+    if (field in fieldBefore) s[field] = fieldBefore[field];
+  }
   commit(); // date affects due/upcoming state, so redraw everything
 });
 
